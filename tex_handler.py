@@ -9,7 +9,7 @@ from typing import Optional, List, Tuple
 from PIL import Image
 
 import constants as C
-import swizzle_aclios # MODIFIED: Using Aclios swizzler directly
+import blocklinear  # block height from mip height, padded GOBs (replaces fixed-mode Aclios)
 import image_utils
 
 class NoeBitStream:
@@ -159,7 +159,7 @@ def load_tex_from_data(data: bytes) -> Optional[TexFile]:
         raw_mip_count_from_header = raw_block2 & 0x3F
         tex.width = (raw_block2 >> 6) & 0x1FFF
         raw_height_from_header = (raw_block2 >> 19) & 0x1FFF
-        tex.height = max(raw_height_from_header, 8)
+        tex.height = raw_height_from_header
         
         raw_block3 = bs.read_uint()
         tex.k_unk2 = raw_block3 & 0xFF
@@ -229,33 +229,13 @@ def load_tex_from_data(data: bytes) -> Optional[TexFile]:
     if tex.pixel_data_swizzled_mip0:
         if tex.version == C.MHGU_VERSION: 
             try:
-                aclios_block_wh, aclios_bytes_per_block = get_aclios_format_params(tex.format)
-                aclios_swizzle_mode = 4 # Using 1 as per your last test
-                
-                print(f"TEX_HANDLER_DEBUG: Using Aclios deswizzle. ImSize=({tex.width},{tex.height}), BlockSize={aclios_block_wh}, BpB={aclios_bytes_per_block}, SwizzleMode={aclios_swizzle_mode}")
-                print(f"  Input swizzled data length: {len(tex.pixel_data_swizzled_mip0)}")
-                
-                tile_width_pixels = (64 // aclios_bytes_per_block) * aclios_block_wh[0]
-                tile_height_pixels = 8 * aclios_block_wh[1] * (2 ** aclios_swizzle_mode)
-
-                if tex.width % tile_width_pixels != 0 or tex.height % tile_height_pixels != 0:
-                    print(f"TEX_HANDLER_WARNING: Aclios padding mismatch! Texture WxH ({tex.width}x{tex.height}) "
-                          f"is not multiple of Aclios tile WxH ({tile_width_pixels}x{tile_height_pixels}).")
-                
-                deswizzler = swizzle_aclios.BytesDeswizzle(
-                    platform='nsw', data=tex.pixel_data_swizzled_mip0,
-                    im_size=(tex.width, tex.height), block_size=aclios_block_wh,
-                    bytes_per_block=aclios_bytes_per_block, swizzle_mode=aclios_swizzle_mode
-                )
-                unswizzled_data = deswizzler.deswizzle()
-                tex.pixel_data_linear_mip0 = unswizzled_data
-            except (swizzle_aclios.InvalidInputDatasize, swizzle_aclios.MissingSwizzleMode, swizzle_aclios.InvalidImageDimension) as aclios_e:
-                print(f"TEX_HANDLER_ERROR: Aclios known error: {aclios_e}")
-                tex.pixel_data_linear_mip0 = tex.pixel_data_swizzled_mip0 
+                (bw, bh_), bpp = get_aclios_format_params(tex.format)
+                ew, eh = (tex.width + bw - 1) // bw, (tex.height + bh_ - 1) // bh_
+                lin = blocklinear.deswizzle(tex.pixel_data_swizzled_mip0, ew, eh, bpp)
+                tex.pixel_data_linear_mip0 = lin
             except Exception as e_unswizzle:
-                print(f"TEX_HANDLER_ERROR: Aclios Unswizzling failed unexpectedly: {e_unswizzle}")
-                # import traceback; traceback.print_exc()
-                tex.pixel_data_linear_mip0 = tex.pixel_data_swizzled_mip0 
+                print(f"TEX_HANDLER_ERROR: deswizzle failed (format {tex.format}): {e_unswizzle}")
+                return None
         else: 
             tex.pixel_data_linear_mip0 = tex.pixel_data_swizzled_mip0
 
@@ -267,7 +247,7 @@ def load_tex_from_data(data: bytes) -> Optional[TexFile]:
                     try: tex.image = Image.frombytes("RGBA", (tex.width, tex.height), rgba_data)
                     except Exception as e_pil: print(f"TEX_HANDLER_ERROR: Pillow Image.frombytes failed: {e_pil}")
             elif tex.get_format_str() == "BGRA8888": 
-                tex.image = image_utils.bgra_to_image(tex.pixel_data_linear_mip0, tex.width, tex.height)
+                tex.image = Image.frombytes("RGBA", (tex.width, tex.height), tex.pixel_data_linear_mip0[:tex.width*tex.height*4])  # format 7 is RGBA in file order (verified on game textures)
     return tex
 
 def get_mtf_format_id_from_string_kukkii_switch(format_str: str) -> Optional[int]:
@@ -298,82 +278,56 @@ def save_tex_to_data(base_tex_info: TexFile, output_image: Image.Image, export_f
         print(f"TEX_HANDLER_ERROR: Unsupported export format '{export_format_str}' for MHGU.")
         return None
 
-    linear_pixel_data_for_swizzling: Optional[bytes] = None
-    # MODIFIED Call to use helper
-    if is_dxt_format_from_id(new_tex_format_id, C.MHGU_VERSION): 
-        rgba_bytes = output_image.convert("RGBA").tobytes("raw", "RGBA")
-        dxt_encode_name = export_format_str 
-        # Aclios uses general DXT names, texconv maps them.
-        # if export_format_str == "ATI1": dxt_encode_name = "ATI1" 
-        # elif export_format_str == "ATI2": dxt_encode_name = "ATI2"
-        dxt_data = image_utils.encode_rgba_to_dxt(rgba_bytes, output_image.width, output_image.height, dxt_encode_name)
-        if not dxt_data: return None
-        linear_pixel_data_for_swizzling = dxt_data
-    elif export_format_str.upper() == "BGRA8888":
-        linear_pixel_data_for_swizzling = image_utils.image_to_bgra(output_image.convert("RGBA"))
-    else:
+    (bw, bh_), bpp = get_aclios_format_params(new_tex_format_id)
+    is_dxt = is_dxt_format_from_id(new_tex_format_id, C.MHGU_VERSION)
+    if not is_dxt and export_format_str.upper() != "BGRA8888":
         print(f"TEX_HANDLER_ERROR: Unhandled export prep for: {export_format_str}")
         return None
-    
-    if not linear_pixel_data_for_swizzling: return None
 
-    try:
-        aclios_block_wh, aclios_bytes_per_block = get_aclios_format_params(new_tex_format_id)
-        aclios_swizzle_mode = 4 # Corrected: Match mode used for deswizzle
+    # Mip chain: keep the base file's mip count (1 for _NOMIP textures); new files get a full chain.
+    full_chain = 1
+    while max(output_image.width, output_image.height) >> full_chain:
+        full_chain += 1
+    want = base_tex_info.mip_map_count if base_tex_info.mip_map_count > 0 else full_chain
+    mip_count = max(1, min(want, full_chain))
 
-        tile_width_pixels = (64 // aclios_bytes_per_block) * aclios_block_wh[0]
-        tile_height_pixels = 8 * aclios_block_wh[1] * (2 ** aclios_swizzle_mode)
+    base_rgba = output_image.convert("RGBA")
+    mips = []
+    for lvl in range(mip_count):
+        w, h = max(1, output_image.width >> lvl), max(1, output_image.height >> lvl)
+        im = base_rgba if lvl == 0 else base_rgba.resize((w, h), Image.BOX)
+        if is_dxt:
+            lin = image_utils.encode_rgba_to_dxt(im.tobytes("raw", "RGBA"), w, h, export_format_str)
+        else:
+            lin = im.tobytes("raw", "RGBA")   # format 7 = RGBA in file order
+        if not lin:
+            print(f"TEX_HANDLER_ERROR: encoding mip {lvl} ({w}x{h}) failed")
+            return None
+        try:
+            mips.append(blocklinear.swizzle(lin, (w + bw - 1) // bw, (h + bh_ - 1) // bh_, bpp))
+        except Exception as e_swizzle:
+            print(f"TEX_HANDLER_ERROR: swizzling mip {lvl} failed: {e_swizzle}")
+            return None
 
-        if output_image.width % tile_width_pixels != 0 or output_image.height % tile_height_pixels != 0:
-             print(f"TEX_HANDLER_ERROR: Export dimensions ({output_image.width}x{output_image.height}) "
-                   f"do not meet Aclios tile multiple requirements ({tile_width_pixels}x{tile_height_pixels}) "
-                   f"for format {new_tex_format_id}, mode {aclios_swizzle_mode}. Aborting save.")
-             return None
-
-        swizzler = swizzle_aclios.BytesSwizzle(
-            platform='nsw', data=linear_pixel_data_for_swizzling,
-            im_size=(output_image.width, output_image.height),
-            block_size=aclios_block_wh, bytes_per_block=aclios_bytes_per_block,
-            swizzle_mode=aclios_swizzle_mode
-        )
-        swizzled_mip0_data = swizzler.swizzle()
-        # print(f"TEX_HANDLER_DEBUG: Aclios Swizzled Mip0 data length for save: {len(swizzled_mip0_data)}")
-
-    except (swizzle_aclios.InvalidInputDatasize, swizzle_aclios.InvalidImageDimension) as aclios_e:
-        print(f"TEX_HANDLER_ERROR: Aclios (Swizzle for Save) known error: {aclios_e}")
-        return None
-    except Exception as e_swizzle:
-        print(f"TEX_HANDLER_ERROR: Aclios Swizzling for export failed: {e_swizzle}")
-        # import traceback; traceback.print_exc()
-        return None
+    offsets, pos = [], 0
+    for m in mips:
+        offsets.append(pos); pos += len(m)
 
     out_bs_buffer = BytesIO()
-    # Use base_tex_info.is_big_endian if TEX was loaded, default to BigE for new Switch TEX
-    is_output_big_endian = base_tex_info.is_big_endian if base_tex_info.magic else True
-    endian_prefix = ">" if is_output_big_endian else "<" 
-    output_magic = base_tex_info.magic if base_tex_info.magic else C.MAGIC_TEX_BIG
-
+    # GU .tex is little-endian ("TEX\0"); never default to the big-endian magic.
+    endian_prefix = "<"
+    output_magic = C.MAGIC_TEX_LITTLE
     out_bs_buffer.write(struct.pack(endian_prefix + "I", output_magic))
-
-    # Corrected: Use base_tex_info.version directly (which is set by main_gui to C.MHGU_VERSION)
-    val1 = ( (base_tex_info.version & 0xFFF) | 
-             ((base_tex_info.k_unk1 & 0xFFF) << 12) |
-             ((base_tex_info.k_unused1 & 0xF) << 24) |
-             ((base_tex_info.alpha_flags & 0xF) << 28) )
+    val1 = ((base_tex_info.version & 0xFFF) | ((base_tex_info.k_unk1 & 0xFFF) << 12) |
+            ((base_tex_info.k_unused1 & 0xF) << 24) | ((base_tex_info.alpha_flags & 0xF) << 28))
     out_bs_buffer.write(struct.pack(endian_prefix + "I", val1))
-    
-    export_mip_count = 1 # Saving only Mip0
-    val2 = ( (export_mip_count & 0x3F) |
-             ((output_image.width & 0x1FFF) << 6) |
-             ((max(output_image.height, 8) & 0x1FFF) << 19) )
+    val2 = ((mip_count & 0x3F) | ((output_image.width & 0x1FFF) << 6) | ((output_image.height & 0x1FFF) << 19))
     out_bs_buffer.write(struct.pack(endian_prefix + "I", val2))
-
-    val3 = ( (base_tex_info.k_unk2 & 0xFF) |
-             ((new_tex_format_id & 0xFF) << 8) |
-             ((base_tex_info.k_unk3 & 0xFFFF) << 16) )
+    val3 = ((base_tex_info.k_unk2 & 0xFF) | ((new_tex_format_id & 0xFF) << 8) | ((base_tex_info.k_unk3 & 0xFFFF) << 16))
     out_bs_buffer.write(struct.pack(endian_prefix + "I", val3))
-
-    out_bs_buffer.write(struct.pack(endian_prefix + "I", len(swizzled_mip0_data))) 
-    out_bs_buffer.write(struct.pack(endian_prefix + "I", 0)) 
-    out_bs_buffer.write(swizzled_mip0_data)
+    out_bs_buffer.write(struct.pack(endian_prefix + "I", pos))
+    for o in offsets:
+        out_bs_buffer.write(struct.pack(endian_prefix + "I", o))
+    for m in mips:
+        out_bs_buffer.write(m)
     return out_bs_buffer.getvalue()

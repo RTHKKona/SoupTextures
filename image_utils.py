@@ -20,7 +20,7 @@ def _get_app_base_path() -> str:
     else:
         # Running in a normal Python environment.
         # Assume texconv.exe is in the current working dir or will be found via PATH.
-        return os.path.abspath(".")
+        return os.path.dirname(os.path.abspath(__file__))
 
 _APP_BASE_PATH = _get_app_base_path()
 TEXCONV_PATH = os.path.join(_APP_BASE_PATH, "texconv.exe")
