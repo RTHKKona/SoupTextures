@@ -31,32 +31,8 @@ def _get_default_tex_header_info() -> tex_handler.TexFile:
     return default_tex_info
 
 def _pad_image_for_export(image: Image.Image, format_id: int, logger: Callable[[str], None] = print) -> Optional[Image.Image]:
-    # Pads the image dimensions to meet Aclios swizzler requirements for the target format.
-    try:
-        aclios_block_wh, aclios_bytes_per_block = tex_handler.get_aclios_format_params(format_id)
-        aclios_swizzle_mode = 4
-        print("aclios_swizzle_mode = 4")
-
-        tile_width_pixels = (64 // aclios_bytes_per_block) * aclios_block_wh[0]
-        tile_height_pixels = 8 * aclios_block_wh[1] * (2 ** aclios_swizzle_mode)
-
-        original_width, original_height = image.width, image.height
-        padded_width = ((original_width + tile_width_pixels - 1) // tile_width_pixels) * tile_width_pixels
-        padded_height = ((original_height + tile_height_pixels - 1) // tile_height_pixels) * tile_height_pixels
-
-        if original_width != padded_width or original_height != padded_height:
-            logger(f"  Padding image from {original_width}x{original_height} to {padded_width}x{padded_height} for export.")
-            padded_image = Image.new("RGBA", (padded_width, padded_height), (0, 0, 0, 0))
-            padded_image.paste(image, (0, 0))
-            return padded_image
-        return image
-            
-    except ValueError as ve:
-        logger(f"Error: Format {format_id} not supported for Aclios padding: {ve}")
-        return None
-    except Exception as e:
-        logger(f"Error during padding calculation: {e}")
-        return None
+    # No padding any more: blocklinear.swizzle pads each mip to whole GOBs itself, so the image keeps its real size.
+    return image
 
 class TexToolApp:
     def __init__(self, root):
